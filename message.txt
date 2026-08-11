@@ -1,0 +1,790 @@
+local Players           = game:GetService("Players")
+local Lighting          = game:GetService("Lighting")
+local Workspace         = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+
+local BOOT_TIMEOUT = 180
+
+task.spawn(function()
+
+local bootStarted = os.clock()
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local function bootRemaining()
+	return math.max(1, BOOT_TIMEOUT - (os.clock() - bootStarted))
+end
+
+local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	or LocalPlayer:WaitForChild("PlayerScripts", bootRemaining())
+if not PlayerScripts then
+	warn("[FPS] PlayerScripts never appeared — aborting")
+	return
+end
+
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+
+do
+	local prev = genv.RivalsFps
+	if prev then
+		pcall(function()
+			prev:Unload()
+		end)
+		genv.RivalsFps = nil
+	end
+	genv.Options = nil
+	genv.Toggles = nil
+end
+
+local Saved = {}
+
+local function store(feature, prop, inst, value)
+	local byProp = Saved[feature]
+	if not byProp then
+		byProp = {}
+		Saved[feature] = byProp
+	end
+	local bucket = byProp[prop]
+	if not bucket then
+		bucket = {}
+		byProp[prop] = bucket
+	end
+	if bucket[inst] == nil then
+		bucket[inst] = value
+	end
+end
+
+local function setProperty(inst, prop, value)
+	inst[prop] = value
+end
+
+local function undo(feature)
+	local byProp = Saved[feature]
+	if not byProp then
+		return 0
+	end
+	local n = 0
+	for prop, bucket in pairs(byProp) do
+		for inst, value in pairs(bucket) do
+			if pcall(setProperty, inst, prop, value) then
+				n += 1
+			end
+		end
+	end
+	Saved[feature] = nil
+	return n
+end
+
+local function isMapRoot(root)
+	if root:IsA("Camera") or root:IsA("Terrain") then
+		return false
+	end
+	if root.Name == "ViewModels" then
+		return false
+	end
+
+	if root:IsA("Model") and Players:GetPlayerFromCharacter(root) ~= nil then
+		return false
+	end
+	return true
+end
+
+local function forEachMapDescendant(fn)
+	local budget = 0
+	for _, root in ipairs(Workspace:GetChildren()) do
+		if isMapRoot(root) then
+			fn(root)
+			for _, d in ipairs(root:GetDescendants()) do
+				fn(d)
+				budget += 1
+				if budget >= 1500 then
+					budget = 0
+					task.wait()
+				end
+			end
+		end
+	end
+end
+
+local function inMapScope(inst)
+	local node = inst
+	while node and node.Parent ~= Workspace do
+		node = node.Parent
+		if node == nil or node == game then
+			return false
+		end
+	end
+	return node ~= nil and isMapRoot(node)
+end
+
+local Opt = {}
+
+function Opt.materials(d)
+	if not d:IsA("BasePart") then
+		return
+	end
+	if d.Material ~= Enum.Material.SmoothPlastic then
+		store("materials", "Material", d, d.Material)
+		d.Material = Enum.Material.SmoothPlastic
+	end
+	if d.Reflectance ~= 0 then
+		store("materials", "Reflectance", d, d.Reflectance)
+		d.Reflectance = 0
+	end
+end
+
+function Opt.textures(d)
+	if (d:IsA("Decal") or d:IsA("Texture")) and d.Transparency < 1 then
+		store("textures", "Transparency", d, d.Transparency)
+		d.Transparency = 1
+	elseif d:IsA("MeshPart") and d.TextureID ~= "" then
+		store("textures", "TextureID", d, d.TextureID)
+		d.TextureID = ""
+	end
+end
+
+function Opt.meshdetail(d)
+	if d:IsA("MeshPart") and d.RenderFidelity ~= Enum.RenderFidelity.Performance then
+		store("meshdetail", "RenderFidelity", d, d.RenderFidelity)
+		d.RenderFidelity = Enum.RenderFidelity.Performance
+	end
+end
+
+function Opt.shadows(d)
+	if d:IsA("BasePart") and d.CastShadow then
+		store("shadows", "CastShadow", d, true)
+		d.CastShadow = false
+	end
+end
+
+function Opt.particles(d)
+	if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke")
+		or d:IsA("Fire") or d:IsA("Sparkles")) and d.Enabled then
+		store("particles", "Enabled", d, true)
+		d.Enabled = false
+	end
+end
+
+local Fps = {}
+local active = {}
+local liveQueue, liveConnection = {}, nil
+
+local function applySweep(feature)
+	local fn = Opt[feature]
+	if not fn then
+		return
+	end
+	forEachMapDescendant(fn)
+end
+
+local function setFeature(feature, on)
+	active[feature] = on or nil
+	if on then
+		task.spawn(applySweep, feature)
+	else
+		undo(feature)
+	end
+end
+
+function Fps.LowQuality(on)
+	if on then
+		pcall(function()
+			local rendering = settings().Rendering
+			store("quality", "QualityLevel", rendering, rendering.QualityLevel)
+			rendering.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		pcall(function()
+			local ugs = UserSettings():GetService("UserGameSettings")
+			store("quality", "SavedQualityLevel", ugs, ugs.SavedQualityLevel)
+			ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+		end)
+	else
+		undo("quality")
+	end
+end
+
+function Fps.GlobalShadows(on)
+	if on then
+		store("globalshadows", "GlobalShadows", Lighting, Lighting.GlobalShadows)
+		Lighting.GlobalShadows = false
+		for _, prop in ipairs({ "EnvironmentDiffuseScale", "EnvironmentSpecularScale" }) do
+			pcall(function()
+				store("globalshadows", prop, Lighting, Lighting[prop])
+				Lighting[prop] = 0
+			end)
+		end
+	else
+		undo("globalshadows")
+	end
+end
+
+function Fps.PostFX(on)
+	if on then
+		for _, effect in ipairs(Lighting:GetChildren()) do
+
+			if effect:IsA("PostEffect") and effect.Enabled then
+				store("postfx", "Enabled", effect, true)
+				effect.Enabled = false
+			end
+		end
+	else
+		undo("postfx")
+	end
+end
+
+function Fps.Terrain(on)
+	local terrain = Workspace:FindFirstChildOfClass("Terrain")
+	if not terrain then
+		return
+	end
+	if on then
+		for prop, value in pairs({
+			WaterWaveSize = 0, WaterWaveSpeed = 0,
+			WaterReflectance = 0, WaterTransparency = 0,
+		}) do
+			pcall(function()
+				store("terrain", prop, terrain, terrain[prop])
+				terrain[prop] = value
+			end)
+		end
+		pcall(function()
+			store("terrain", "Decoration", terrain, terrain.Decoration)
+			terrain.Decoration = false
+		end)
+	else
+		undo("terrain")
+	end
+end
+
+local function drainQueue()
+	local batch = liveQueue
+	if #batch == 0 then
+		return
+	end
+	liveQueue = {}
+	for _, inst in ipairs(batch) do
+		if inst.Parent ~= nil and inMapScope(inst) then
+			for feature in pairs(active) do
+				local fn = Opt[feature]
+				if fn then
+					pcall(fn, inst)
+				end
+			end
+		end
+	end
+end
+
+local function setLiveMode(on)
+	if on and not liveConnection then
+		liveConnection = Workspace.DescendantAdded:Connect(function(inst)
+			if #liveQueue < 4000 then
+				liveQueue[#liveQueue + 1] = inst
+			end
+		end)
+		task.spawn(function()
+			while liveConnection do
+				drainQueue()
+				task.wait(1)
+			end
+		end)
+	elseif not on and liveConnection then
+		liveConnection:Disconnect()
+		liveConnection = nil
+		liveQueue = {}
+	end
+end
+
+local fpsCapTouched = false
+
+local function setCap(value)
+	if type(setfpscap) ~= "function" then
+		return false
+	end
+	local ok = pcall(setfpscap, value)
+	if ok then
+		fpsCapTouched = true
+	end
+	return ok
+end
+
+local Wrap = { enabled = false, name = "Glass" }
+
+local CosmeticLibrary, ClientViewModel, FighterController
+local modulesReady = false
+local wraps = {}
+
+local function gameFullyUp()
+	return Workspace:FindFirstChild("ViewModels") ~= nil
+		and LocalPlayer.Character ~= nil
+		and PlayerScripts:FindFirstChild("Controllers") ~= nil
+		and ReplicatedStorage:FindFirstChild("Modules") ~= nil
+end
+
+local function ensureModules()
+	if modulesReady then
+		return true
+	end
+	if not gameFullyUp() then
+		return false
+	end
+
+	local function grab(root, ...)
+		local node = root
+		for _, seg in ipairs({ ... }) do
+			node = node and node:FindFirstChild(seg)
+		end
+		if not node then
+			return nil
+		end
+		local ok, mod = pcall(require, node)
+		return ok and mod or nil
+	end
+
+	CosmeticLibrary   = grab(ReplicatedStorage, "Modules", "CosmeticLibrary")
+	ClientViewModel   = grab(PlayerScripts, "Modules", "ClientReplicatedClasses",
+		"ClientFighter", "ClientItem", "ClientViewModel")
+	FighterController = grab(PlayerScripts, "Controllers", "FighterController")
+
+	if CosmeticLibrary and CosmeticLibrary.Cosmetics then
+		table.clear(wraps)
+		for name, info in pairs(CosmeticLibrary.Cosmetics) do
+			if info.Type == "Wrap" then
+				wraps[#wraps + 1] = name
+			end
+		end
+		table.sort(wraps)
+	end
+
+	modulesReady = ClientViewModel ~= nil
+	return modulesReady
+end
+
+local function isLocalViewModel(vm)
+	local item = rawget(vm, "ClientItem")
+	local fighter = item and rawget(item, "ClientFighter")
+	return fighter ~= nil and rawget(fighter, "IsLocalPlayer") == true
+end
+
+local originalGetWrap
+local wrapHookActive = false
+
+local hookedGetWrap = function(self, ...)
+	local wrap = originalGetWrap(self, ...)
+	if wrap or not Wrap.enabled then
+		return wrap
+	end
+	if not isLocalViewModel(self) then
+		return wrap
+	end
+	local info = CosmeticLibrary and CosmeticLibrary.Cosmetics[Wrap.name]
+	if info and info.Type == "Wrap" then
+
+		return { Name = Wrap.name }
+	end
+	return wrap
+end
+
+local function setWrapHook(on)
+	if on and not ensureModules() then
+		return false
+	end
+	if not ClientViewModel then
+		return false
+	end
+	if on and not wrapHookActive then
+		originalGetWrap = ClientViewModel.GetWrap
+		ClientViewModel.GetWrap = hookedGetWrap
+		wrapHookActive = true
+	elseif not on and wrapHookActive then
+		if ClientViewModel.GetWrap == hookedGetWrap then
+			ClientViewModel.GetWrap = originalGetWrap
+		end
+		wrapHookActive = false
+	end
+	return true
+end
+
+local function refreshWraps()
+	if not ensureModules() or not FighterController then
+		return 0
+	end
+	local fighter = rawget(FighterController, "LocalFighter")
+	if type(fighter) ~= "table" then
+		return 0
+	end
+	local n = 0
+	for _, item in pairs(rawget(fighter, "Items") or {}) do
+		local vm = type(item) == "table" and rawget(item, "ViewModel")
+		if type(vm) == "table" and pcall(vm._UpdateWrap, vm) then
+			n += 1
+		end
+	end
+	return n
+end
+
+local function restoreEverything()
+	setWrapHook(false)
+	setLiveMode(false)
+	for feature in pairs(Saved) do
+		undo(feature)
+	end
+	table.clear(active)
+	if fpsCapTouched then
+		pcall(function()
+			setfpscap(0)
+		end)
+		fpsCapTouched = false
+	end
+	pcall(refreshWraps)
+end
+
+do
+	local deadline = os.clock() + 120
+	while not LocalPlayer:FindFirstChildOfClass("PlayerGui") and os.clock() < deadline do
+		task.wait(0.25)
+	end
+end
+
+local REPO = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
+local CACHE = "linoria_library.lua"
+
+local function loadLibrary()
+	if isfile and isfile(CACHE) then
+		local ok, cached = pcall(readfile, CACHE)
+		if ok and type(cached) == "string" and #cached > 1000 then
+			local built, result = pcall(function()
+				return loadstring(cached)()
+			end)
+			if built and type(result) == "table" then
+				return result
+			end
+			if delfile then
+				pcall(delfile, CACHE)
+			end
+		end
+	end
+	local ok, result = pcall(function()
+		local src = game:HttpGet(REPO .. "Library.lua")
+		if type(src) ~= "string" or #src < 1000 then
+			error("short or empty response", 0)
+		end
+		local built = loadstring(src)
+		if not built then
+			error("library did not compile", 0)
+		end
+		local lib = built()
+		if type(lib) == "table" and writefile then
+			pcall(writefile, CACHE, src)
+		end
+		return lib
+	end)
+	return ok and type(result) == "table" and result or nil
+end
+
+local Library = loadLibrary()
+if not Library then
+	warn("[FPS] UI failed to load")
+	genv.RivalsFps = { Unload = restoreEverything }
+	return
+end
+
+local Options, Toggles = genv.Options, genv.Toggles
+if type(Options) ~= "table" or type(Toggles) ~= "table" then
+	warn("[FPS] UI library did not expose Options/Toggles")
+	restoreEverything()
+	return
+end
+
+local Window = Library:CreateWindow({
+	Title = "RIVALS — FPS",
+	Center = true,
+	AutoShow = true,
+	TabPadding = 8,
+	MenuFadeTime = 0.15,
+})
+
+local guiConnection
+local function anchorGui()
+	local gui = rawget(Library, "ScreenGui")
+	if not gui then
+		return
+	end
+	local target = (gethui and gethui()) or game:GetService("CoreGui")
+	pcall(function()
+		if gui.Parent ~= target then
+			gui.Parent = target
+		end
+	end)
+end
+anchorGui()
+do
+	local gui = rawget(Library, "ScreenGui")
+	if gui then
+		guiConnection = gui:GetPropertyChangedSignal("Parent"):Connect(function()
+			if gui.Parent ~= nil then
+				anchorGui()
+			end
+		end)
+	end
+end
+
+local Tabs = {
+	Fps  = Window:AddTab("FPS"),
+	Wrap = Window:AddTab("Wrap"),
+	UI   = Window:AddTab("UI"),
+}
+
+local Geometry = Tabs.Fps:AddLeftGroupbox("Map geometry")
+
+local function sweepToggle(id, text, feature, tooltip)
+	Geometry:AddToggle(id, {
+		Text = text, Default = false, Tooltip = tooltip,
+		Callback = function(value)
+			setFeature(feature, value)
+		end,
+	})
+end
+
+sweepToggle("Materials", "Flat materials", "materials",
+	"SmoothPlastic + zero reflectance on map parts (5,278 here)")
+sweepToggle("Textures", "Strip textures", "textures",
+	"Hides decals/textures and clears MeshPart TextureID (1,572 here)")
+sweepToggle("MeshDetail", "Low mesh detail", "meshdetail",
+	"RenderFidelity = Performance on meshes (2,725 here) — usually the biggest win")
+sweepToggle("PartShadows", "No part shadows", "shadows",
+	"CastShadow = false on map parts")
+sweepToggle("Particles", "No ambient particles", "particles",
+	"Emitters/trails/smoke/fire present on the map")
+
+local Global = Tabs.Fps:AddRightGroupbox("Global")
+
+local function globalToggle(id, text, fn, tooltip)
+	Global:AddToggle(id, {
+		Text = text, Default = false, Tooltip = tooltip,
+		Callback = function(value)
+			task.spawn(function()
+				local ok, err = pcall(fn, value)
+				if not ok then
+					Library:Notify(text .. " failed: " .. tostring(err), 4)
+				end
+			end)
+		end,
+	})
+end
+
+globalToggle("LowQuality", "Lowest quality level", Fps.LowQuality,
+	"Render quality → Level01")
+globalToggle("NoGlobalShadows", "No global shadows", Fps.GlobalShadows,
+	"Lighting.GlobalShadows off + zero environment scales")
+globalToggle("NoPostFX", "No post-processing", Fps.PostFX,
+	"Every enabled PostEffect under Lighting")
+globalToggle("FlatTerrain", "Flat terrain water", Fps.Terrain,
+	"Zero waves/reflectance and no grass decoration")
+
+Global:AddToggle("LiveMode", {
+	Text = "Keep optimising new objects",
+	Default = false,
+	Tooltip = "Re-applies your enabled options to map objects that stream in "
+		.. "later. Batched once per second so it does not thrash.",
+	Callback = function(value)
+		setLiveMode(value)
+	end,
+})
+
+local Frame = Tabs.Fps:AddRightGroupbox("Frame cap")
+
+Frame:AddSlider("FpsCap", {
+	Text = "FPS cap", Default = 240, Min = 30, Max = 1000, Rounding = 0,
+	Callback = function(value)
+		setCap(value)
+	end,
+})
+
+Frame:AddButton({
+	Text = "Uncap",
+	Func = function()
+		Library:Notify(setCap(0) and "FPS uncapped" or "setfpscap unavailable", 3)
+	end,
+})
+
+local Actions = Tabs.Fps:AddLeftGroupbox("Actions")
+
+Actions:AddButton({
+	Text = "Everything on",
+	Func = function()
+		task.spawn(function()
+			for _, id in ipairs({ "Materials", "Textures", "MeshDetail", "PartShadows",
+				"Particles", "LowQuality", "NoGlobalShadows", "NoPostFX", "FlatTerrain" }) do
+				if Toggles[id] then
+					Toggles[id]:SetValue(true)
+				end
+			end
+			Library:Notify("All rendering options enabled", 3)
+		end)
+	end,
+})
+
+Actions:AddButton({
+	Text = "Restore everything",
+	Func = function()
+		task.spawn(function()
+			for _, id in ipairs({ "Materials", "Textures", "MeshDetail", "PartShadows",
+				"Particles", "LowQuality", "NoGlobalShadows", "NoPostFX", "FlatTerrain",
+				"LiveMode" }) do
+				if Toggles[id] then
+					Toggles[id]:SetValue(false)
+				end
+			end
+			Library:Notify("Rendering restored", 3)
+		end)
+	end,
+})
+
+Actions:AddLabel("Map geometry only. Players, your viewmodel and the camera are "
+	.. "untouched on purpose — dissolving those would be a visual advantage.", true)
+Actions:AddLabel("Restore only reaches objects that still exist; a round change "
+	.. "can strand old ones.", true)
+
+local WrapBox = Tabs.Wrap:AddLeftGroupbox("Force wrap")
+
+WrapBox:AddLabel("This is a cosmetic spoof, not a legitimate feature. It makes "
+	.. "your client draw a wrap you may not own. Nothing is sent to the server, "
+	.. "but it is still one hook on a game module.", true)
+
+WrapBox:AddToggle("ForceWrap", {
+	Text    = "Force wrap on every weapon",
+	Default = false,
+	Risky   = true,
+	Tooltip = "Installs a hook on ClientViewModel.GetWrap while on, removes it when off",
+	Callback = function(value)
+		Wrap.enabled = value
+		if not value then
+			setWrapHook(false)
+			task.spawn(refreshWraps)
+			return
+		end
+
+		task.spawn(function()
+			for _ = 1, 120 do
+				if not Wrap.enabled then
+					return
+				end
+				if setWrapHook(true) then
+					refreshWraps()
+					return
+				end
+				task.wait(1)
+			end
+			Library:Notify("Wrap: game never finished loading", 4)
+		end)
+	end,
+})
+
+local WrapDropdown = WrapBox:AddDropdown("WrapName", {
+	Text = "Wrap",
+	Values = { "Glass" },
+	Default = 1,
+	Callback = function(value)
+		if type(value) ~= "string" or value == "" then
+			return
+		end
+
+		local info = CosmeticLibrary and CosmeticLibrary.Cosmetics[value]
+		if not CosmeticLibrary or (info and info.Type == "Wrap") then
+			Wrap.name = value
+			task.spawn(refreshWraps)
+		end
+	end,
+})
+
+task.spawn(function()
+	for _ = 1, 300 do
+		if ensureModules() and #wraps > 0 then
+			local out = { "Glass" }
+			for _, name in ipairs(wraps) do
+				if name ~= "Glass" then
+					out[#out + 1] = name
+				end
+				if #out >= 60 then
+					break
+				end
+			end
+			pcall(function()
+				WrapDropdown:SetValues(out)
+				WrapDropdown:SetValue(Wrap.name)
+			end)
+			return
+		end
+		task.wait(1)
+	end
+end)
+
+WrapBox:AddButton({
+	Text = "Refresh my weapons",
+	Func = function()
+		task.spawn(function()
+			Library:Notify(("Refreshed %d weapon(s)"):format(refreshWraps()), 3)
+		end)
+	end,
+})
+
+WrapBox:AddLabel("The wrap list fills in once the game has finished loading. If you "
+	.. "own a wrap, equipping it in the game's own Customize menu does the same "
+	.. "thing with no hook at all.", true)
+
+local MenuBox = Tabs.UI:AddLeftGroupbox("Menu")
+
+MenuBox:AddLabel("Menu keybind"):AddKeyPicker("MenuKeybind", {
+	Default = "RightShift", NoUI = true, Text = "Menu keybind",
+})
+Library.ToggleKeybind = Options.MenuKeybind
+
+MenuBox:AddButton({
+	Text = "Unload",
+	Func = function()
+		Library:Unload()
+	end,
+})
+
+Library:OnUnload(function()
+	if guiConnection then
+		guiConnection:Disconnect()
+		guiConnection = nil
+	end
+	restoreEverything()
+	pcall(function()
+		local gui = rawget(Library, "ScreenGui")
+		if gui then
+			gui:Destroy()
+		end
+	end)
+	genv.Options = nil
+	genv.Toggles = nil
+	genv.RivalsFps = nil
+	print("[FPS] unloaded")
+end)
+
+genv.RivalsFps = {
+	Fps      = Fps,
+	Refresh  = refreshWraps,
+	Library  = Library,
+	LoadMs   = 0,
+	Unload   = function()
+		Library:Unload()
+	end,
+}
+genv.RivalsFps.LoadMs = math.floor((os.clock() - bootStarted) * 1000)
+
+print(("[FPS] loaded in %dms — FPS tools ready; wrap list fills once the game is up")
+	:format(genv.RivalsFps.LoadMs))
+
+end)

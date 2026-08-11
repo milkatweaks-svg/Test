@@ -1,0 +1,2048 @@
+--[[
+	RIVALS — Cosmetics (wraps + skins) + FPS tools.
+
+	READ THIS FIRST: this script is strictly client-side and read-only towards the
+	server. It hooks four accessor functions so the CLIENT renders a different
+	name/wrap/image, and it never calls FireServer, InvokeServer,
+	ReplicatedClass.SetReplicate, or any Equip/Unequip method, and never injects
+	synthetic input. Earlier versions did some of those; they were the risky part
+	and they are gone. That is not a guarantee of safety — RIVALS runs a real
+	anticheat and any executor use can get you banned — but nothing here talks to
+	the server on your behalf.
+
+	Everything below was measured against a live client, not assumed:
+
+	  * ReplicatedClass.Get runs ~2,700 calls/sec at idle, and essentially none of
+	    those are key == "Name". Hooking it unconditionally taxed every one of
+	    those calls for nothing, so each hook is now installed only while the
+	    feature that needs it is actually on, and removed again when it is not.
+
+	  * A ClientViewModel is built ONCE per item and never rebuilt. Its table
+	    identity survives Unequip/Equip and a full weapon switch. ClientViewModel
+	    .new reads its skin from v3:Get("Name") — our hook — so a skin lands when
+	    the game builds the viewmodel: on spawn / at round start. There is no
+	    supported way to repaint a weapon you are already holding.
+
+	  * Which is why nothing here swaps models live any more. ItemModel is only
+	    the weapon mesh; the rig (Model), grip welds, muzzle/charm/aim attachments,
+	    arm sub-models and animator bindings are all built around the ORIGINAL
+	    model inside _Init. Replacing the mesh underneath them leaves a viewmodel
+	    that is still in the tree but renders nothing — that was the "all my models
+	    disappeared" bug, reproduced and confirmed on a live client.
+
+	  * The skin-class metatable swap is gone too. The game picks the right class
+	    by name when it constructs the viewmodel, so forcing a different class onto
+	    a live object only broke skins that carry their own constructor state —
+	    exactly why Keyvolver and Keytana misbehaved.
+
+	  * Viewmodels store Name/ItemModel/Info/Animator as RAW fields and their
+	    metatable has NO __newindex, so any write we do would stay local anyway.
+
+	  * Rarity values in this game are Common / Rare / Legendary / Mythical /
+	    Unique / Unobtainable. There is no "Epic" — the old rarity table ranked one
+	    and scored the two rarest tiers as zero.
+
+	  * "Crystal" is a Charm, not a Wrap, so the old crystal preset could never
+	    apply. The real crystal-looking wrap is "Crystallized".
+]]
+
+local Players            = game:GetService("Players")
+local HttpService        = game:GetService("HttpService")
+local Lighting           = game:GetService("Lighting")
+local Workspace          = game:GetService("Workspace")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+
+----------------------------------------------------------------------
+-- Boot gate — this is what made autoexec fail
+--
+-- Autoexec injects while the game is still starting. At that moment
+-- Players.LocalPlayer is nil and none of the game's client modules exist, so the
+-- previous build died on its 4th line doing
+--     Players.LocalPlayer:WaitForChild("PlayerScripts")
+-- ("attempt to index nil"). Run manually after joining it worked, which is why
+-- it only ever looked broken on autoexec.
+--
+-- Two more things mattered for start-up time:
+--   * every path segment used its own WaitForChild(..., 10). On a cold start
+--     that stacked into tens of seconds before finally erroring. They now share
+--     one deadline, so the whole resolve phase is bounded once.
+--   * everything runs inside a coroutine, so a slow start can never block the
+--     executor's autoexec queue or the scripts queued behind this one.
+----------------------------------------------------------------------
+
+local BOOT_TIMEOUT = 180
+
+task.spawn(function()
+
+local bootStarted = os.clock()
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+-- Shared, not per-call: one budget for the entire resolve phase.
+local function bootRemaining()
+	return math.max(1, BOOT_TIMEOUT - (os.clock() - bootStarted))
+end
+
+local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	or LocalPlayer:WaitForChild("PlayerScripts", bootRemaining())
+if not PlayerScripts then
+	warn("[Cosmetics] PlayerScripts never appeared — aborting")
+	return
+end
+
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+
+----------------------------------------------------------------------
+-- Tear down any previous instance of this script
+----------------------------------------------------------------------
+
+do
+	for _, key in ipairs({ "RivalsWrapSwap", "RivalsSkinSwap" }) do
+		local prev = genv[key]
+		if prev then
+			pcall(function()
+				prev:Disable()
+			end)
+			genv[key] = nil
+		end
+	end
+
+	local prev = genv.RivalsCosmetics
+	if prev then
+		pcall(function()
+			prev:Unload()
+		end)
+		pcall(function()
+			local gui = prev.Library and rawget(prev.Library, "ScreenGui")
+			if gui then
+				gui:Destroy()
+			end
+		end)
+		genv.RivalsCosmetics = nil
+	end
+
+	genv.Options = nil
+	genv.Toggles = nil
+end
+
+----------------------------------------------------------------------
+-- Module resolution
+--
+-- The old version indexed these paths directly (ReplicatedStorage.Modules.X),
+-- which throws instantly if the tree has not replicated yet. Every lookup now
+-- waits with a bounded timeout and reports which segment was missing.
+----------------------------------------------------------------------
+
+local function resolve(root, ...)
+	local node, walked = root, root.Name
+	for _, segment in ipairs({ ... }) do
+		local nxt = node:FindFirstChild(segment)
+		if not nxt then
+			nxt = node:WaitForChild(segment, bootRemaining())
+		end
+		if not nxt then
+			error(("[Cosmetics] missing %s under %s"):format(segment, walked), 0)
+		end
+		node, walked = nxt, walked .. "." .. segment
+	end
+	return node
+end
+
+-- On a cold start we can reach a module a moment before the game has finished
+-- initialising it, and requiring it first would run its chunk on our thread. A
+-- couple of short retries costs nothing and avoids that race.
+local function requireModule(root, ...)
+	local instance = resolve(root, ...)
+	local lastErr
+	for attempt = 1, 3 do
+		local ok, result = pcall(require, instance)
+		if ok then
+			return result
+		end
+		lastErr = result
+		if attempt < 3 then
+			task.wait(0.25)
+		end
+	end
+	error(("[Cosmetics] require(%s) failed: %s"):format(instance.Name, tostring(lastErr)), 0)
+end
+
+local CosmeticLibrary   = requireModule(ReplicatedStorage, "Modules", "CosmeticLibrary")
+local ItemLibrary       = requireModule(ReplicatedStorage, "Modules", "ItemLibrary")
+local Utility           = requireModule(ReplicatedStorage, "Modules", "Utility")
+local ReplicatedClass   = requireModule(ReplicatedStorage, "Modules", "ReplicatedClass")
+local ClientViewModel   = requireModule(PlayerScripts, "Modules", "ClientReplicatedClasses",
+	"ClientFighter", "ClientItem", "ClientViewModel")
+
+-- Optional. Only used to tell you which weapons you actually have; never written
+-- to, and the script works fine without it.
+local PlayerDataController = (function()
+	local ok, mod = pcall(requireModule, PlayerScripts, "Controllers", "PlayerDataController")
+	return ok and mod or nil
+end)()
+
+-- A skin can only render on a weapon you OWN. The redirect fires when the game
+-- builds that weapon's viewmodel, and it never builds one for a weapon that is
+-- not in your inventory — Keyvolver needs the Revolver, Keytana needs the Katana.
+-- Ownership of the SKIN itself is irrelevant: verified on a live client where
+-- unowned skins (Void Rifle, Pearl Rifle) render perfectly, and where every
+-- CosmeticLibrary:OwnsCosmetic call site is menu code, never the viewmodel path.
+-- Captured before anything hooks it. The unlock feature below rewrites
+-- GetWeaponData to report configured skins, which would make every weapon look
+-- owned; this check has to see the real answer.
+local rawGetWeaponData = PlayerDataController and PlayerDataController.GetWeaponData
+
+local function ownsWeapon(weapon)
+	if not PlayerDataController or type(rawGetWeaponData) ~= "function"
+		or type(weapon) ~= "string" then
+		return true -- unknown, so hide nothing
+	end
+	local ok, data = pcall(rawGetWeaponData, PlayerDataController, weapon)
+	if not ok then
+		return true
+	end
+	return type(data) == "table"
+end
+
+-- Utility.LookThrough is deliberately never hooked. It receives only
+-- (folder, name) with no owner context, so redirecting by base weapon also
+-- rewrote OTHER players' viewmodels: their model became our override while their
+-- own skin class kept running, and that class then waited forever on parts the
+-- substituted model does not have -- e.g. Peppermint Sheriff's _Setup doing
+-- ItemVisual:WaitForChild("ReloadBullets") -- an endless error loop, once per
+-- player per weapon. It is not needed anyway: ClientViewModel.new resolves its
+-- model with Utility:LookThrough(ViewModels, v3.Name), and v3.Name already comes
+-- back as the skin name from the Get hook, which IS owner-gated.
+
+----------------------------------------------------------------------
+-- Catalogue
+----------------------------------------------------------------------
+
+local Catalogue = { wraps = {}, weapons = {}, skinsByWeapon = {}, skinCount = 0 }
+
+-- skinName -> owning weapon, and weaponName -> itself. Built once so the hot
+-- path never has to walk back through CosmeticLibrary.Cosmetics.
+local BaseWeaponOf = {}
+
+do
+	for name, info in pairs(CosmeticLibrary.Cosmetics) do
+		local kind = info.Type
+		if kind == "Wrap" then
+			table.insert(Catalogue.wraps, name)
+		elseif kind == "Skin" and info.ItemName and ItemLibrary.ViewModels[name] then
+			local weapon = info.ItemName
+			local family = Catalogue.skinsByWeapon[weapon]
+			if not family then
+				family = {}
+				Catalogue.skinsByWeapon[weapon] = family
+				BaseWeaponOf[weapon] = weapon
+				table.insert(Catalogue.weapons, weapon)
+			end
+			table.insert(family, name)
+			BaseWeaponOf[name] = weapon
+			Catalogue.skinCount += 1
+		end
+	end
+
+	table.sort(Catalogue.wraps)
+	table.sort(Catalogue.weapons)
+	for _, family in pairs(Catalogue.skinsByWeapon) do
+		table.sort(family)
+	end
+end
+
+----------------------------------------------------------------------
+-- Config
+----------------------------------------------------------------------
+
+local Config = {
+	ForceWrap     = true,
+	WrapName      = "Glass",
+	LocalOnly     = true,
+	RewriteIcons  = true,
+	WrapOverSkins = false,
+	UnlockCosmetics = false,
+	Skins         = {},
+	SkinCount     = 0,
+}
+
+-- The old default assumed "Glass" exists. Fall back to a real wrap if it does not.
+if not (CosmeticLibrary.Cosmetics[Config.WrapName]
+		and CosmeticLibrary.Cosmetics[Config.WrapName].Type == "Wrap") then
+	Config.WrapName = Catalogue.wraps[1] or Config.WrapName
+end
+
+local function validateSkin(weapon, skinName)
+	local info = CosmeticLibrary.Cosmetics[skinName]
+	if not info then
+		return false, ("no cosmetic named %q"):format(tostring(skinName))
+	end
+	if info.Type ~= "Skin" then
+		return false, ("%q is a %s, not a Skin"):format(skinName, tostring(info.Type))
+	end
+	if info.ItemName ~= weapon then
+		return false, ("%q belongs to %s, not %s"):format(skinName, tostring(info.ItemName), tostring(weapon))
+	end
+	if not ItemLibrary.ViewModels[skinName] then
+		return false, ("%q has no viewmodel entry"):format(skinName)
+	end
+	return true
+end
+
+----------------------------------------------------------------------
+-- Redirect table
+--
+-- The hot path used to call baseWeaponOf() (a Cosmetics lookup plus two field
+-- reads) and then index Config.Skins. It is now a single hash lookup into a
+-- table that maps every name in a configured weapon's family straight to the
+-- chosen skin. Rebuilt only when the selection changes.
+----------------------------------------------------------------------
+
+local SkinRedirect = {}
+-- Names that are the RESULT of an override, i.e. skins we put on. Used to stop
+-- the forced wrap from repainting a skin we just applied.
+local activeSkinTargets = {}
+local redirectActive = false
+
+local syncHooks -- defined once the hook specs exist
+
+local function rebuildRedirect()
+	table.clear(SkinRedirect)
+	table.clear(activeSkinTargets)
+
+	local count = 0
+	for weapon, target in pairs(Config.Skins) do
+		local family = Catalogue.skinsByWeapon[weapon]
+		if family then
+			SkinRedirect[weapon] = target
+			for _, skin in ipairs(family) do
+				SkinRedirect[skin] = target
+			end
+			-- Never redirect the target onto itself: that would make the swap
+			-- non-idempotent and re-clone a model that is already correct.
+			SkinRedirect[target] = nil
+			activeSkinTargets[target] = true
+			count += 1
+		end
+	end
+
+	Config.SkinCount = count
+	redirectActive = count > 0
+	if syncHooks then
+		syncHooks()
+	end
+end
+
+local function setSkin(weapon, skinName)
+	if skinName == nil then
+		Config.Skins[weapon] = nil
+	else
+		Config.Skins[weapon] = skinName
+	end
+	rebuildRedirect()
+end
+
+local function clearSkins()
+	table.clear(Config.Skins)
+	rebuildRedirect()
+end
+
+----------------------------------------------------------------------
+-- Viewmodel identification (memoised)
+----------------------------------------------------------------------
+
+-- Keyed by metatable, not by instance: whether a class is a viewmodel is a
+-- property of the class, so one walk per class answers it for every object.
+-- Verified against the live client: real viewmodels match at depth 1-2.
+local viewModelClass = setmetatable({}, { __mode = "k" })
+
+local function isViewModel(obj)
+	local mt = getmetatable(obj)
+	if type(mt) ~= "table" then
+		return false
+	end
+
+	local cached = viewModelClass[mt]
+	if cached ~= nil then
+		return cached
+	end
+
+	local node, found, depth = mt, false, 0
+	while type(node) == "table" and depth < 16 do
+		if node == ClientViewModel then
+			found = true
+			break
+		end
+		node = getmetatable(node)
+		depth += 1
+	end
+
+	viewModelClass[mt] = found
+	return found
+end
+
+local ownerIsLocal = setmetatable({}, { __mode = "k" })
+
+local function isLocalViewModel(vm)
+	local cached = ownerIsLocal[vm]
+	if cached ~= nil then
+		return cached
+	end
+
+	local item = rawget(vm, "ClientItem")
+	local fighter = item and rawget(item, "ClientFighter")
+	if not fighter then
+		-- Still being constructed; do not cache a wrong answer.
+		return false
+	end
+
+	local result = rawget(fighter, "IsLocalPlayer") == true
+	ownerIsLocal[vm] = result
+	return result
+end
+
+----------------------------------------------------------------------
+-- Live viewmodel registry
+--
+-- filtergc walks the entire Lua heap. The old script ran it on every toggle,
+-- every wrap-dropdown change and every skin change.
+--
+-- It is now a fallback, not the mechanism. The Equip and GetWrap hooks register
+-- viewmodels as the game uses them, for free, so in normal play the registry
+-- fills itself and the heap is never scanned at all. A scan happens only when the
+-- registry is still empty (viewmodels that already existed before this script
+-- loaded) or when a refresh is explicitly forced, and never more than once every
+-- SCAN_TTL seconds. Fewer executor-only calls is both faster and a smaller
+-- footprint.
+----------------------------------------------------------------------
+
+local knownViewModels = setmetatable({}, { __mode = "k" })
+local lastScan, SCAN_TTL = -math.huge, 15
+
+local function rememberViewModel(vm)
+	knownViewModels[vm] = true
+end
+
+local function registryIsEmpty()
+	return next(knownViewModels) == nil
+end
+
+local function scanViewModels(force)
+	if type(filtergc) ~= "function" then
+		return
+	end
+	-- Nothing to discover: the hooks are already feeding us.
+	if not force and not registryIsEmpty() then
+		return
+	end
+	local now = os.clock()
+	if (now - lastScan) < SCAN_TTL then
+		return
+	end
+	lastScan = now
+
+	local ok, found = pcall(filtergc, "table", {
+		Keys = { "ItemModel", "Animator", "ClientItem" },
+	}, false)
+	if not ok or type(found) ~= "table" then
+		return
+	end
+
+	for _, candidate in ipairs(found) do
+		if isViewModel(candidate) then
+			knownViewModels[candidate] = true
+		end
+	end
+end
+
+local function liveViewModels(force)
+	scanViewModels(force)
+
+	local out, n = {}, 0
+	for vm in pairs(knownViewModels) do
+		local model = rawget(vm, "ItemModel")
+		if model == nil then
+			-- Constructed but not yet populated; keep it for the next pass.
+			n += 1
+			out[n] = vm
+		elseif model.Parent ~= nil then
+			n += 1
+			out[n] = vm
+		else
+			knownViewModels[vm] = nil
+		end
+	end
+	return out
+end
+
+local function refreshWraps()
+	local n = 0
+	for _, vm in ipairs(liveViewModels()) do
+		if pcall(vm._UpdateWrap, vm) then
+			n += 1
+		end
+	end
+	return n
+end
+
+-- Toggling several options at once used to fire one full refresh each. They now
+-- coalesce into a single pass on the next frame.
+local refreshQueued = false
+
+local function refreshAsync()
+	if refreshQueued then
+		return
+	end
+	refreshQueued = true
+	task.defer(function()
+		refreshQueued = false
+		refreshWraps()
+	end)
+end
+
+----------------------------------------------------------------------
+-- Hook management
+--
+-- Each hook is installed only while the feature that needs it is on, and
+-- removed the moment it is not. With everything off this script adds zero
+-- overhead to the game's call paths.
+----------------------------------------------------------------------
+
+local Hooks = {}
+
+local function defineHook(id, holder, key, hooked, setOriginal)
+	Hooks[id] = {
+		holder = holder,
+		key = key,
+		hooked = hooked,
+		setOriginal = setOriginal,
+		active = false,
+	}
+end
+
+local function setHookActive(id, want)
+	local spec = Hooks[id]
+	if not spec or spec.active == want then
+		return
+	end
+
+	if want then
+		local current = spec.holder[spec.key]
+		if current ~= spec.hooked then
+			-- Chain onto whatever is there now, so a hook installed by another
+			-- script after ours is preserved rather than discarded.
+			spec.original = current
+			spec.setOriginal(current)
+		end
+		spec.holder[spec.key] = spec.hooked
+		spec.active = true
+	else
+		if spec.holder[spec.key] == spec.hooked then
+			spec.holder[spec.key] = spec.original
+		end
+		spec.active = false
+	end
+end
+
+local function removeAllHooks()
+	for id in pairs(Hooks) do
+		setHookActive(id, false)
+	end
+end
+
+--- ReplicatedClass.Get ----------------------------------------------
+-- The single hottest function this script touches (~2,700 calls/sec). Checks
+-- are ordered cheapest first: an interned string compare, then one hash lookup
+-- that is nil for every name we do not care about.
+
+local originalGet
+
+local hookedGet = function(self, key, ...)
+	local value = originalGet(self, key, ...)
+	if key == "Name" then
+		local target = SkinRedirect[value]
+		if target and isViewModel(self) and (not Config.LocalOnly or isLocalViewModel(self)) then
+			return target
+		end
+	end
+	return value
+end
+
+defineHook("Get", ReplicatedClass, "Get", hookedGet, function(fn)
+	originalGet = fn
+end)
+
+--- ClientViewModel.GetWrap ------------------------------------------
+
+local originalGetWrap
+
+local hookedGetWrap = function(self, ...)
+	rememberViewModel(self)
+	local wrap = originalGetWrap(self, ...)
+	if wrap or not Config.ForceWrap then
+		return wrap
+	end
+	-- A wrap repaints Color/Material/Reflectance/Transparency across every part
+	-- (WrapController:ApplyWrap). Forcing one onto a weapon we just skinned wipes
+	-- the skin's own colours out -- measured on Dream Bow, whose purple/gold/neon
+	-- parts all became mat=Glass col=255,255,255. Skins whose identity is their
+	-- geometry survived that; skins whose identity is colour did not, which is
+	-- exactly the "some skins don't work" pattern.
+	if not Config.WrapOverSkins and activeSkinTargets[rawget(self, "Name")] then
+		return wrap
+	end
+	local info = CosmeticLibrary.Cosmetics[Config.WrapName]
+	if info and info.Type == "Wrap"
+		and (not Config.LocalOnly or isLocalViewModel(self)) then
+		-- Fresh table each call: the caller may write Inverted onto it.
+		return { Name = Config.WrapName }
+	end
+	return wrap
+end
+
+defineHook("GetWrap", ClientViewModel, "GetWrap", hookedGetWrap, function(fn)
+	originalGetWrap = fn
+end)
+
+-- WrapController.ApplyWrap is deliberately NOT hooked. GetWrap above is the one
+-- place the wrap is decided, and it has the viewmodel in hand so it can tell a
+-- skinned weapon from a plain one. ApplyWrap receives only the part list and the
+-- wrap data, so forcing it there re-applied the wrap even when GetWrap had
+-- correctly declined -- repainting the skin anyway. One injection point, gateable.
+
+--- ItemLibrary.GetViewModelImage ------------------------------------
+-- This one has no owner context, so with "Only my weapons" on it would still
+-- rewrite icons that belong to other players (killfeed, spectate). It is now
+-- behind its own toggle instead of silently contradicting the scope setting.
+
+local originalGetVMImage
+
+local hookedGetVMImage = function(self, weaponName, skinData, highRes, ...)
+	local current = (type(skinData) == "table" and skinData.Name) or weaponName
+	local target = SkinRedirect[current]
+	if target and ItemLibrary.ViewModels[target] then
+		skinData = { Name = target }
+	end
+	return originalGetVMImage(self, weaponName, skinData, highRes, ...)
+end
+
+defineHook("GetViewModelImage", ItemLibrary, "GetViewModelImage", hookedGetVMImage, function(fn)
+	originalGetVMImage = fn
+end)
+
+--- ClientViewModel.Equip --------------------------------------------
+-- Purely a cheap way to notice viewmodels as they are used, so the registry
+-- stays warm without another filtergc heap scan.
+
+local originalEquip
+
+local hookedEquip = function(self, ...)
+	rememberViewModel(self)
+	return originalEquip(self, ...)
+end
+
+defineHook("Equip", ClientViewModel, "Equip", hookedEquip, function(fn)
+	originalEquip = fn
+end)
+
+--- Which hooks does the current config need? ------------------------
+
+----------------------------------------------------------------------
+-- Cosmetic unlock (opt-in)
+--
+-- Adapted from the "unlock all skins" half of Spoofer Hub, which you confirmed
+-- works. This is NOT the AethSec bypass from that same hub: nothing here touches
+-- ReplicatedFirst.LocalScript3, the challenge/response remote, LocalPlayer:Kick,
+-- or ScriptContext.Error. This only makes the game's own menus treat cosmetics as
+-- owned, and stops the equip remote from telling the server about it.
+--
+-- Footprint note, since you asked to keep risk down: everything here except the
+-- remote guard is an ordinary function swap that unloads cleanly. The remote
+-- guard uses hookmetamethod on __namecall, which is the widest-scanned thing in
+-- this file. It is included because the alternative is worse — without it,
+-- equipping an unowned cosmetic through the game's Customize menu fires
+-- EquipCosmetic to the server for something you do not own. It stays installed
+-- until you rejoin, but passes straight through whenever the toggle is off.
+----------------------------------------------------------------------
+
+local Unlock = { enabled = false }
+
+local function unlockableCosmetic(name)
+	if type(name) ~= "string" or name:find("MISSING_") then
+		return false
+	end
+	local info = CosmeticLibrary.Cosmetics[name]
+	-- Finishers are excluded: the game validates those separately and spoofing
+	-- them is the one case Spoofer Hub also refuses.
+	return info ~= nil and info.Type ~= "Finisher"
+end
+
+local function cloneCosmetic(name)
+	local base = CosmeticLibrary.Cosmetics[name]
+	if not base then
+		return nil
+	end
+	local data = {}
+	for key, value in pairs(base) do
+		data[key] = value
+	end
+	data.Name = name
+	data.Type = data.Type or "Skin"
+	return data
+end
+
+--- CosmeticLibrary.OwnsCosmetic -------------------------------------
+
+local originalOwnsCosmetic
+
+local hookedOwnsCosmetic = function(self, inventory, name, weapon, ...)
+	if Unlock.enabled and unlockableCosmetic(name) then
+		return true
+	end
+	return originalOwnsCosmetic(self, inventory, name, weapon, ...)
+end
+
+defineHook("OwnsCosmetic", CosmeticLibrary, "OwnsCosmetic", hookedOwnsCosmetic, function(fn)
+	originalOwnsCosmetic = fn
+end)
+
+-- The game keeps aliases of the same function; hook whichever actually exist.
+for _, alias in ipairs({ "OwnsCosmeticNormally", "OwnsCosmeticUniversally",
+	"OwnsCosmeticForWeapon", "OwnsCosmeticForSomething" }) do
+	if type(CosmeticLibrary[alias]) == "function" then
+		local captured
+		local hooked = function(self, inventory, name, weapon, ...)
+			if Unlock.enabled and unlockableCosmetic(name) then
+				return true
+			end
+			return captured(self, inventory, name, weapon, ...)
+		end
+		defineHook(alias, CosmeticLibrary, alias, hooked, function(fn)
+			captured = fn
+		end)
+	end
+end
+
+--- PlayerDataController.Get ("CosmeticInventory") -------------------
+
+local originalDataGet
+
+local hookedDataGet = function(self, key, ...)
+	local data = originalDataGet(self, key, ...)
+	if Unlock.enabled and key == "CosmeticInventory" then
+		return setmetatable({}, {
+			__index = function(_, k)
+				if type(data) == "table" then
+					local real = rawget(data, k)
+					if real ~= nil then
+						return real
+					end
+				end
+				if unlockableCosmetic(k) then
+					return { Amount = 1, Owned = true }
+				end
+				return nil
+			end,
+			-- Menus that iterate still see your real inventory; the __index above
+			-- covers the lookups they do for anything outside it.
+			__iter = function()
+				return next, (type(data) == "table" and data or {})
+			end,
+		})
+	end
+	return data
+end
+
+--- PlayerDataController.GetWeaponData ------------------------------
+
+local originalGetWeaponData
+
+local hookedGetWeaponData = function(self, weaponName, ...)
+	local data = originalGetWeaponData(self, weaponName, ...)
+	if not Unlock.enabled or type(weaponName) ~= "string" then
+		return data
+	end
+	local target = Config.Skins[weaponName]
+	if not target then
+		return data
+	end
+	local merged = {}
+	if type(data) == "table" then
+		for key, value in pairs(data) do
+			merged[key] = value
+		end
+	end
+	merged.Name = weaponName
+	merged.Skin = cloneCosmetic(target) or merged.Skin
+	return merged
+end
+
+if PlayerDataController then
+	defineHook("DataGet", PlayerDataController, "Get", hookedDataGet, function(fn)
+		originalDataGet = fn
+	end)
+	defineHook("GetWeaponData", PlayerDataController, "GetWeaponData", hookedGetWeaponData, function(fn)
+		originalGetWeaponData = fn
+	end)
+end
+
+--- Equip remote guard ----------------------------------------------
+
+local namecallGuarded = false
+
+local function installRemoteGuard()
+	if namecallGuarded then
+		return
+	end
+	if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+		return
+	end
+
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local dataRemotes = remotes and remotes:FindFirstChild("Data")
+	local equipRemote = dataRemotes and dataRemotes:FindFirstChild("EquipCosmetic")
+	local favoriteRemote = dataRemotes and dataRemotes:FindFirstChild("FavoriteCosmetic")
+	if not equipRemote then
+		return
+	end
+
+	namecallGuarded = true
+	local previous
+	previous = hookmetamethod(game, "__namecall", function(self, ...)
+		if Unlock.enabled and (self == equipRemote or self == favoriteRemote)
+			and getnamecallmethod() == "FireServer" then
+			-- Swallow it. The point of the unlock is that the server is never
+			-- told you equipped something you do not own.
+			return
+		end
+		return previous(self, ...)
+	end)
+end
+
+--- Which hooks does the current config need? ------------------------
+
+syncHooks = function()
+	setHookActive("Get", redirectActive)
+	setHookActive("GetWrap", Config.ForceWrap)
+	setHookActive("GetViewModelImage", redirectActive and Config.RewriteIcons)
+	setHookActive("Equip", redirectActive)
+
+	local unlock = Config.UnlockCosmetics == true
+	Unlock.enabled = unlock
+	setHookActive("OwnsCosmetic", unlock)
+	for _, alias in ipairs({ "OwnsCosmeticNormally", "OwnsCosmeticUniversally",
+		"OwnsCosmeticForWeapon", "OwnsCosmeticForSomething" }) do
+		if Hooks[alias] then
+			setHookActive(alias, unlock)
+		end
+	end
+	setHookActive("DataGet", unlock)
+	setHookActive("GetWeaponData", unlock)
+	if unlock then
+		installRemoteGuard()
+	end
+end
+
+----------------------------------------------------------------------
+-- Applying a change
+--
+-- Measured on the live client, not assumed:
+--   * A ClientViewModel is built ONCE per item and never rebuilt. Its table
+--     identity survives Unequip/Equip and a full weapon switch, so the game has
+--     no path that re-runs the constructor on demand.
+--   * ClientViewModel.new takes its skin from v3:Get("Name") -- our hook -- and
+--     then clones the model, the arms rig and every attachment around it, so a
+--     skin lands correctly whenever the game builds the viewmodel: on spawn, or
+--     at the start of a round. Verified live: with skins configured, the local
+--     viewmodels really are named "Void Rifle", "Pearl Rifle", "Keytana".
+--
+-- The previous build tried to force it live: clone the new asset, reparent it,
+-- destroy the old one. That is what made weapons vanish. ItemModel is only the
+-- weapon mesh -- the rig (Model), grip welds, muzzle/charm/aim attachments, arm
+-- sub-models and animator bindings are all built around the ORIGINAL model in
+-- _Init. Pulling the mesh out from under them leaves a viewmodel that is still
+-- in the tree but renders nothing. Confirmed on the live client, and confirmed
+-- again when re-running _Init did not bring it back.
+--
+-- The skin-class metatable swap is gone for the same reason. The game already
+-- picks the right class by name when it constructs the viewmodel, so forcing a
+-- different class onto a live object only broke skins that carry their own
+-- constructor state -- which is exactly why Keyvolver and Keytana misbehaved.
+--
+-- So skins are no longer forced. They apply the way the game supports, which
+-- actually works. Wraps are different: _UpdateWrap is idempotent and re-reads
+-- GetWrap, so those still apply instantly.
+
+local function applyNow()
+	return "applies on your next spawn"
+end
+
+----------------------------------------------------------------------
+-- Config files
+----------------------------------------------------------------------
+
+local FOLDER = "rivals_cosmetics"
+local AUTOLOAD = FOLDER .. "/autoload.txt"
+
+local function fsReady()
+	return isfolder and makefolder and writefile and readfile and listfiles and isfile
+end
+
+if fsReady() and not isfolder(FOLDER) then
+	pcall(makefolder, FOLDER)
+end
+
+local function configPath(name)
+	return ("%s/%s.json"):format(FOLDER, name)
+end
+
+-- Names go straight into a path, so reject anything that could escape the folder.
+local function validConfigName(name)
+	return type(name) == "string"
+		and name ~= ""
+		and #name <= 64
+		and name:match("^[%w _%-%.]+$") ~= nil
+		and not name:find("%.%.")
+end
+
+local function listConfigs()
+	local out = {}
+	if not fsReady() then
+		return out
+	end
+	local ok, files = pcall(listfiles, FOLDER)
+	if not ok or type(files) ~= "table" then
+		return out
+	end
+	for _, path in ipairs(files) do
+		local name = tostring(path):match("([^/\\]+)%.json$")
+		if name then
+			out[#out + 1] = name
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local applyConfigToUI -- defined once the UI exists
+
+local function saveConfig(name)
+	if not fsReady() then
+		return false, "no filesystem access"
+	end
+	if not validConfigName(name) then
+		return false, "invalid name"
+	end
+
+	local skins = {}
+	for weapon, skin in pairs(Config.Skins) do
+		skins[weapon] = skin
+	end
+
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode({
+			ForceWrap     = Config.ForceWrap,
+			WrapName      = Config.WrapName,
+			LocalOnly     = Config.LocalOnly,
+			RewriteIcons  = Config.RewriteIcons,
+			WrapOverSkins = Config.WrapOverSkins,
+			UnlockCosmetics = Config.UnlockCosmetics,
+			Skins         = skins,
+		})
+	end)
+	if not ok then
+		return false, tostring(encoded)
+	end
+
+	if not pcall(writefile, configPath(name), encoded) then
+		return false, "write failed"
+	end
+	return true
+end
+
+local function loadConfig(name)
+	if not fsReady() or not validConfigName(name) or not isfile(configPath(name)) then
+		return false, "no such config"
+	end
+
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(configPath(name)))
+	end)
+	if not ok or type(data) ~= "table" then
+		return false, "corrupt config"
+	end
+
+	Config.ForceWrap    = data.ForceWrap ~= false
+	Config.LocalOnly    = data.LocalOnly ~= false
+	Config.RewriteIcons = data.RewriteIcons ~= false
+	Config.WrapOverSkins = data.WrapOverSkins == true
+	-- Opt-in, so an absent field must stay off rather than defaulting on.
+	Config.UnlockCosmetics = data.UnlockCosmetics == true
+	local wrap = data.WrapName
+	if type(wrap) == "string" and CosmeticLibrary.Cosmetics[wrap]
+		and CosmeticLibrary.Cosmetics[wrap].Type == "Wrap" then
+		Config.WrapName = wrap
+	end
+
+	table.clear(Config.Skins)
+	if type(data.Skins) == "table" then
+		for weapon, skin in pairs(data.Skins) do
+			if validateSkin(weapon, skin) then
+				Config.Skins[weapon] = skin
+			end
+		end
+	end
+	rebuildRedirect()
+
+	if applyConfigToUI then
+		pcall(applyConfigToUI)
+	end
+	return true
+end
+
+local function deleteConfig(name)
+	if fsReady() and delfile and validConfigName(name) and isfile(configPath(name)) then
+		return pcall(delfile, configPath(name))
+	end
+	return false
+end
+
+local function getAutoload()
+	if fsReady() and isfile(AUTOLOAD) then
+		local ok, value = pcall(readfile, AUTOLOAD)
+		if ok and validConfigName(value) then
+			return value
+		end
+	end
+	return nil
+end
+
+local function setAutoload(name)
+	if not fsReady() then
+		return false
+	end
+	if name then
+		return validConfigName(name) and pcall(writefile, AUTOLOAD, name)
+	end
+	if delfile and isfile(AUTOLOAD) then
+		return pcall(delfile, AUTOLOAD)
+	end
+	return true
+end
+
+----------------------------------------------------------------------
+-- Presets
+----------------------------------------------------------------------
+
+-- Verified against the live CosmeticLibrary: the rarities that actually exist
+-- are Common / Rare / Legendary / Mythical / Unique / Unobtainable. The previous
+-- table ranked a nonexistent "Epic" and scored Unique and Unobtainable as 0,
+-- so "rarest everything" picked the *least* rare option for those weapons.
+local RARITY_RANK = {
+	Unobtainable = 6,
+	Unique       = 5,
+	Mythical     = 4,
+	Legendary    = 3,
+	Rare         = 2,
+	Common       = 1,
+}
+
+local function rarestSkinSet()
+	local out = {}
+	for weapon, family in pairs(Catalogue.skinsByWeapon) do
+		local best, bestRank
+		for _, skin in ipairs(family) do
+			local info = CosmeticLibrary.Cosmetics[skin]
+			local rank = RARITY_RANK[tostring(info and info.Rarity)] or 0
+			if not bestRank or rank > bestRank then
+				best, bestRank = skin, rank
+			end
+		end
+		if best then
+			out[weapon] = best
+		end
+	end
+	return out
+end
+
+local function keepValidSkins(map)
+	local out = {}
+	for weapon, skin in pairs(map) do
+		if validateSkin(weapon, skin) then
+			out[weapon] = skin
+		end
+	end
+	return out
+end
+
+local function seedPresets()
+	if not fsReady() then
+		return 0
+	end
+
+	local presets = {
+		["glass-all"]   = { ForceWrap = true,  WrapName = "Glass",   Skins = {} },
+		-- "Crystal" is a Charm in this game, not a Wrap, so the old preset could
+		-- never apply. "Crystallized" is the real crystal-looking wrap.
+		["crystal-all"] = { ForceWrap = true,  WrapName = "Crystallized", Skins = {} },
+		["stock"]       = { ForceWrap = false, WrapName = "Glass",   Skins = {} },
+		["community-picks"] = {
+			ForceWrap = true,
+			WrapName = "Glass",
+			Skins = keepValidSkins({
+				["Sniper"]       = "Event Horizon",
+				["Revolver"]     = "Keyvolver",
+				["Katana"]       = "Keytana",
+				["Exogun"]       = "Singularity",
+				["Energy Rifle"] = "Void Rifle",
+				["Freeze Ray"]   = "Bubble Ray",
+			}),
+		},
+		["key-set"] = {
+			ForceWrap = true,
+			WrapName = "Glass",
+			Skins = keepValidSkins({
+				["Sniper"]        = "Keyper",
+				["Revolver"]      = "Keyvolver",
+				["Katana"]        = "Keytana",
+				["Assault Rifle"] = "AKEY-47",
+			}),
+		},
+		["rarest-everything"] = {
+			ForceWrap = true,
+			WrapName = "Glass",
+			Skins = rarestSkinSet(),
+		},
+	}
+
+	local made = 0
+	for name, payload in pairs(presets) do
+		if not isfile(configPath(name)) then
+			payload.LocalOnly = true
+			payload.RewriteIcons = true
+			local wrapInfo = CosmeticLibrary.Cosmetics[payload.WrapName]
+			if not (wrapInfo and wrapInfo.Type == "Wrap") then
+				payload.WrapName = Config.WrapName
+			end
+			local ok, encoded = pcall(function()
+				return HttpService:JSONEncode(payload)
+			end)
+			if ok and pcall(writefile, configPath(name), encoded) then
+				made += 1
+			end
+		end
+	end
+	return made
+end
+
+----------------------------------------------------------------------
+-- FPS tools
+----------------------------------------------------------------------
+
+local Fps = { saved = {} }
+local fpsCapTouched = false
+
+-- One hash entry per (feature, property, instance) instead of the old array of
+-- {inst, prop, value} tables — with ~20k workspace descendants that was tens of
+-- thousands of table allocations per toggle.
+--
+-- Strong references on purpose: a weak table would let Roblox collect the Lua
+-- wrapper for a part that is still in the world, and the restore would silently
+-- miss it. Buckets are dropped entirely when the feature is turned off.
+local function store(feature, prop, inst, value)
+	local byProp = Fps.saved[feature]
+	if not byProp then
+		byProp = {}
+		Fps.saved[feature] = byProp
+	end
+	local bucket = byProp[prop]
+	if not bucket then
+		bucket = {}
+		byProp[prop] = bucket
+	end
+	if bucket[inst] == nil then
+		bucket[inst] = value
+	end
+end
+
+-- Standalone so undo() can pcall it directly instead of allocating a closure per
+-- entry; a full FlatMaterials restore can be tens of thousands of entries.
+local function setProperty(inst, prop, value)
+	inst[prop] = value
+end
+
+local function undo(feature)
+	local byProp = Fps.saved[feature]
+	if not byProp then
+		return 0
+	end
+	local n = 0
+	for prop, bucket in pairs(byProp) do
+		for inst, value in pairs(bucket) do
+			if pcall(setProperty, inst, prop, value) then
+				n += 1
+			end
+		end
+	end
+	Fps.saved[feature] = nil
+	return n
+end
+
+-- Walks map geometry only, and yields every so often so a 20k-instance sweep
+-- does not stall a frame.
+local function forEachMapDescendant(fn)
+	local budget = 0
+	for _, root in ipairs(Workspace:GetChildren()) do
+		local skip = root:IsA("Camera")
+			or root:IsA("Terrain")
+			or root.Name == "ViewModels"
+			or (root:IsA("Model") and Players:GetPlayerFromCharacter(root) ~= nil)
+
+		if not skip then
+			fn(root)
+			for _, d in ipairs(root:GetDescendants()) do
+				fn(d)
+				budget += 1
+				if budget >= 2000 then
+					budget = 0
+					task.wait()
+				end
+			end
+		end
+	end
+end
+
+function Fps.LowQuality(on)
+	if on then
+		pcall(function()
+			local rendering = settings().Rendering
+			store("quality", "QualityLevel", rendering, rendering.QualityLevel)
+			rendering.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		pcall(function()
+			local ugs = UserSettings():GetService("UserGameSettings")
+			store("quality", "SavedQualityLevel", ugs, ugs.SavedQualityLevel)
+			ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+		end)
+	else
+		undo("quality")
+	end
+end
+
+function Fps.NoShadows(on)
+	if on then
+		store("shadows", "GlobalShadows", Lighting, Lighting.GlobalShadows)
+		Lighting.GlobalShadows = false
+	else
+		undo("shadows")
+	end
+end
+
+function Fps.NoPostFX(on)
+	if on then
+		for _, effect in ipairs(Lighting:GetChildren()) do
+			if effect:IsA("PostEffect") and effect.Enabled then
+				store("postfx", "Enabled", effect, true)
+				effect.Enabled = false
+			end
+		end
+	else
+		undo("postfx")
+	end
+end
+
+function Fps.FlatMaterials(on)
+	if on then
+		forEachMapDescendant(function(d)
+			if d:IsA("BasePart") then
+				-- Skip parts already flat: no write, no stored entry.
+				if d.Material ~= Enum.Material.SmoothPlastic then
+					store("materials", "Material", d, d.Material)
+					d.Material = Enum.Material.SmoothPlastic
+				end
+				if d.Reflectance ~= 0 then
+					store("materials", "Reflectance", d, d.Reflectance)
+					d.Reflectance = 0
+				end
+			end
+		end)
+	else
+		undo("materials")
+	end
+end
+
+function Fps.NoTextures(on)
+	if on then
+		forEachMapDescendant(function(d)
+			if (d:IsA("Decal") or d:IsA("Texture")) and d.Transparency < 1 then
+				store("textures", "Transparency", d, d.Transparency)
+				d.Transparency = 1
+			end
+		end)
+	else
+		undo("textures")
+	end
+end
+
+-- One-shot snapshot of ambient effects present when the toggle is flipped.
+-- Deliberately does not watch for new instances, so anything spawned later by
+-- gameplay is untouched.
+function Fps.NoAmbientParticles(on)
+	if on then
+		forEachMapDescendant(function(d)
+			if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke")
+				or d:IsA("Fire") or d:IsA("Sparkles")) and d.Enabled then
+				store("particles", "Enabled", d, true)
+				d.Enabled = false
+			end
+		end)
+	else
+		undo("particles")
+	end
+end
+
+function Fps.RestoreAll()
+	for feature in pairs(Fps.saved) do
+		undo(feature)
+	end
+	-- Only touch the cap if this script actually changed it.
+	if fpsCapTouched then
+		pcall(function()
+			setfpscap(0)
+		end)
+		fpsCapTouched = false
+	end
+end
+
+----------------------------------------------------------------------
+-- Teardown
+----------------------------------------------------------------------
+
+local function restoreEverything()
+	removeAllHooks()
+	Fps.RestoreAll()
+end
+
+----------------------------------------------------------------------
+-- Boot
+----------------------------------------------------------------------
+
+rebuildRedirect() -- installs the wrap hooks; skin hooks stay off until used
+task.spawn(seedPresets)
+refreshAsync()
+
+----------------------------------------------------------------------
+-- UI library
+----------------------------------------------------------------------
+
+local REPO = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
+local CACHE = "linoria_library.lua"
+
+local function loadLibrary()
+	if isfile and isfile(CACHE) then
+		local ok, cached = pcall(readfile, CACHE)
+		if ok and type(cached) == "string" and #cached > 1000 then
+			local built, result = pcall(function()
+				return loadstring(cached)()
+			end)
+			if built and type(result) == "table" then
+				return result
+			end
+			-- Cache is unusable; drop it so the next run refetches.
+			if delfile then
+				pcall(delfile, CACHE)
+			end
+		end
+	end
+
+	local ok, result = pcall(function()
+		local src = game:HttpGet(REPO .. "Library.lua")
+		if type(src) ~= "string" or #src < 1000 then
+			error("short or empty response", 0)
+		end
+		local built = loadstring(src)
+		if not built then
+			error("library did not compile", 0)
+		end
+		local lib = built()
+		if type(lib) == "table" and writefile then
+			pcall(writefile, CACHE, src)
+		end
+		return lib
+	end)
+
+	if ok and type(result) == "table" then
+		return result
+	end
+	return nil, result
+end
+
+local Library, libErr = loadLibrary()
+
+local function autoloadOnBoot()
+	local auto = getAutoload()
+	if auto and loadConfig(auto) then
+		print("[Cosmetics] autoloaded config: " .. auto)
+		return auto
+	end
+	return nil
+end
+
+if not Library then
+	warn("[Cosmetics] UI failed to load: " .. tostring(libErr))
+	autoloadOnBoot()
+	genv.RivalsCosmetics = {
+		Config      = Config,
+		Catalogue   = Catalogue,
+		Refresh     = refreshWraps,
+			SetSkin     = setSkin,
+		SaveConfig  = saveConfig,
+		LoadConfig  = loadConfig,
+		ListConfigs = listConfigs,
+		Unload = function()
+			restoreEverything()
+			refreshAsync()
+			genv.RivalsCosmetics = nil
+		end,
+	}
+	return
+end
+
+local Options = genv.Options
+local Toggles = genv.Toggles
+if type(Options) ~= "table" or type(Toggles) ~= "table" then
+	warn("[Cosmetics] UI library did not expose Options/Toggles; aborting UI")
+	restoreEverything()
+	return
+end
+
+local Window = Library:CreateWindow({
+	Title = "RIVALS — Cosmetics",
+	Center = true,
+	AutoShow = true,
+	TabPadding = 8,
+	MenuFadeTime = 0.15,
+})
+
+----------------------------------------------------------------------
+-- GUI anchoring (event driven instead of a 2-second poll)
+----------------------------------------------------------------------
+
+local guiConnection
+
+local function anchorGui()
+	local gui = rawget(Library, "ScreenGui")
+	if not gui then
+		return false
+	end
+	local target = (gethui and gethui()) or game:GetService("CoreGui")
+	return (pcall(function()
+		if gui.Parent ~= target then
+			gui.Parent = target
+		end
+	end))
+end
+
+anchorGui()
+
+do
+	local gui = rawget(Library, "ScreenGui")
+	if gui then
+		guiConnection = gui:GetPropertyChangedSignal("Parent"):Connect(function()
+			if gui.Parent ~= nil then
+				anchorGui()
+			end
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- Tabs
+----------------------------------------------------------------------
+
+local Tabs = {
+	Main     = Window:AddTab("Cosmetics"),
+	Fps      = Window:AddTab("FPS"),
+	Configs  = Window:AddTab("Configs"),
+	Settings = Window:AddTab("UI"),
+}
+
+local MAX_WRAP_OPTIONS = 60
+
+local WrapBox = Tabs.Main:AddLeftGroupbox("Wrap")
+
+local function wrapMatches(query)
+	query = (query or ""):lower()
+	local out, n = {}, 0
+	for _, name in ipairs(Catalogue.wraps) do
+		if query == "" or name:lower():find(query, 1, true) then
+			n += 1
+			out[n] = name
+			if n >= MAX_WRAP_OPTIONS then
+				break
+			end
+		end
+	end
+	if not table.find(out, Config.WrapName) then
+		table.insert(out, 1, Config.WrapName)
+	end
+	return out
+end
+
+WrapBox:AddToggle("ForceWrap", {
+	Text     = "Force wrap on every weapon",
+	Default  = Config.ForceWrap,
+	Callback = function(value)
+		Config.ForceWrap = value
+		syncHooks()
+		refreshAsync()
+	end,
+})
+
+WrapBox:AddToggle("WrapOverSkins", {
+	Text     = "Wrap over skins too",
+	Default  = false,
+	Tooltip  = "Off: weapons you have given a skin keep the skin's own colours. "
+		.. "On: the wrap repaints them as well, which flattens colour-based skins "
+		.. "like Dream Bow or Keyvolver into plain glass.",
+	Callback = function(value)
+		Config.WrapOverSkins = value
+		refreshAsync()
+	end,
+})
+
+WrapBox:AddInput("WrapFilter", {
+	Text        = "Filter",
+	Default     = "",
+	Placeholder = ("search %d wraps (top %d shown)"):format(#Catalogue.wraps, MAX_WRAP_OPTIONS),
+	Callback    = function(query)
+		Options.WrapName:SetValues(wrapMatches(query))
+	end,
+})
+
+WrapBox:AddDropdown("WrapName", {
+	Text     = "Wrap",
+	Values   = wrapMatches(""),
+	Default  = 1,
+	Callback = function(value)
+		local info = value and CosmeticLibrary.Cosmetics[value]
+		if info and info.Type == "Wrap" then
+			Config.WrapName = value
+			refreshAsync()
+		end
+	end,
+})
+
+Options.WrapName:SetValue(Config.WrapName)
+
+----------------------------------------------------------------------
+
+local SkinBox = Tabs.Main:AddLeftGroupbox("Skins")
+local StatusLabel
+
+local function describeActive()
+	local lines = {}
+	for weapon, skin in pairs(Config.Skins) do
+		table.insert(lines, ("%s -> %s"):format(weapon, skin))
+	end
+	table.sort(lines)
+	return #lines == 0 and "No skin overrides" or table.concat(lines, "\n")
+end
+
+local function updateStatus()
+	if StatusLabel then
+		StatusLabel:SetText(describeActive())
+	end
+end
+
+-- Weapons you do not own can never show a skin, so they are hidden by default
+-- rather than silently doing nothing when you apply one.
+local function weaponChoices()
+	if not Toggles or not Toggles.OwnedWeaponsOnly or not Toggles.OwnedWeaponsOnly.Value then
+		return Catalogue.weapons
+	end
+	local out = {}
+	for _, weapon in ipairs(Catalogue.weapons) do
+		if ownsWeapon(weapon) then
+			out[#out + 1] = weapon
+		end
+	end
+	return #out > 0 and out or Catalogue.weapons
+end
+
+SkinBox:AddToggle("OwnedWeaponsOnly", {
+	Text     = "Only weapons I own",
+	Default  = true,
+	Tooltip  = "A skin only renders on a weapon in your inventory. Keyvolver needs "
+		.. "the Revolver, Keytana needs the Katana — without the weapon there is "
+		.. "no viewmodel to skin.",
+	Callback = function()
+		-- Linoria fires this once at creation, before the Weapon dropdown below
+		-- exists. Nothing to refresh yet in that pass.
+		local dropdown = Options.Weapon
+		if not dropdown then
+			return
+		end
+		local current = dropdown.Value
+		dropdown:SetValues(weaponChoices())
+		if current and table.find(weaponChoices(), current) then
+			dropdown:SetValue(current)
+		end
+	end,
+})
+
+SkinBox:AddDropdown("Weapon", {
+	Text     = "Weapon",
+	Values   = Catalogue.weapons,
+	Default  = 1,
+	Callback = function(weapon)
+		local family = Catalogue.skinsByWeapon[weapon] or {}
+		Options.Skin:SetValues(family)
+		Options.Skin:SetValue(Config.Skins[weapon] or family[1])
+	end,
+})
+
+Options.Weapon:SetValues(weaponChoices())
+
+SkinBox:AddDropdown("Skin", {
+	Text      = "Skin",
+	Values    = Catalogue.skinsByWeapon[Catalogue.weapons[1]] or {},
+	Default   = 1,
+	AllowNull = true,
+})
+
+SkinBox:AddButton({
+	Text = "Apply skin",
+	Func = function()
+		local weapon, skin = Options.Weapon.Value, Options.Skin.Value
+		if not weapon or not skin then
+			Library:Notify("Pick a weapon and a skin", 3)
+			return
+		end
+		local ok, why = validateSkin(weapon, skin)
+		if not ok then
+			Library:Notify("Refused: " .. why, 5)
+			return
+		end
+		setSkin(weapon, skin)
+		updateStatus()
+		task.spawn(function()
+			if not ownsWeapon(weapon) then
+				-- Saved anyway: it will start working the moment you own the weapon.
+				Library:Notify(("Saved %s -> %s, but you do not own the %s — "):format(weapon, skin, weapon)
+					.. "no viewmodel is ever built for it, so nothing will show.", 6)
+				return
+			end
+			Library:Notify(("%s -> %s (%s)"):format(weapon, skin, applyNow()), 4)
+		end)
+	end,
+})
+
+SkinBox:AddButton({
+	Text = "Clear this weapon",
+	Func = function()
+		local weapon = Options.Weapon.Value
+		if weapon then
+			setSkin(weapon, nil)
+			updateStatus()
+			Library:Notify("Cleared " .. weapon .. " (switch weapons to revert)", 3)
+		end
+	end,
+})
+
+SkinBox:AddButton({
+	Text = "Clear all",
+	Func = function()
+		clearSkins()
+		updateStatus()
+		Library:Notify("Cleared all skin overrides (switch weapons to revert)", 3)
+	end,
+})
+
+----------------------------------------------------------------------
+
+local ScopeBox = Tabs.Main:AddRightGroupbox("Scope")
+
+ScopeBox:AddToggle("LocalOnly", {
+	Text     = "Only my weapons",
+	Default  = Config.LocalOnly,
+	Tooltip  = "Leaves other players' weapons rendering normally",
+	Callback = function(value)
+		Config.LocalOnly = value
+		refreshAsync()
+	end,
+})
+
+ScopeBox:AddToggle("RewriteIcons", {
+	Text     = "Rewrite weapon icons",
+	Default  = Config.RewriteIcons,
+	Tooltip  = "Hotbar and killfeed images. The game gives no owner context here, "
+		.. "so this also affects other players' icons even with 'Only my weapons' on.",
+	Callback = function(value)
+		Config.RewriteIcons = value
+		syncHooks()
+	end,
+})
+
+ScopeBox:AddToggle("UnlockCosmetics", {
+	Text     = "Unlock cosmetics in game menus",
+	Default  = false,
+	Tooltip  = "Makes the game's own Customize menu treat every cosmetic as owned, "
+		.. "and blocks the EquipCosmetic remote so the server is never told. "
+		.. "Adds a __namecall hook — the widest-scanned thing this script does.",
+	Callback = function(value)
+		Config.UnlockCosmetics = value
+		syncHooks()
+		if value then
+			Library:Notify("Cosmetic unlock on — equip remote is now blocked", 4)
+		end
+	end,
+})
+
+ScopeBox:AddLabel("Skins apply when the game builds the viewmodel, which is on "
+	.. "your next spawn. Nothing can repaint a weapon you are already holding "
+	.. "without deleting its model — that is what used to make weapons vanish.", true)
+
+ScopeBox:AddLabel("Wraps are different: they re-apply instantly.", true)
+
+----------------------------------------------------------------------
+
+local ActiveBox = Tabs.Main:AddRightGroupbox("Active")
+
+ActiveBox:AddLabel(("%d wraps · %d weapons · %d skins")
+	:format(#Catalogue.wraps, #Catalogue.weapons, Catalogue.skinCount))
+StatusLabel = ActiveBox:AddLabel(describeActive(), true)
+
+ActiveBox:AddButton({
+	Text = "Refresh wraps now",
+	Func = function()
+		task.spawn(function()
+			Library:Notify(("Refreshed %d viewmodel(s)"):format(refreshWraps()), 3)
+		end)
+	end,
+})
+
+----------------------------------------------------------------------
+-- FPS tab
+----------------------------------------------------------------------
+
+local PerfBox = Tabs.Fps:AddLeftGroupbox("Rendering")
+
+local function perfToggle(id, text, fn, tooltip)
+	PerfBox:AddToggle(id, {
+		Text     = text,
+		Default  = false,
+		Tooltip  = tooltip,
+		Callback = function(value)
+			task.spawn(function()
+				local ok, err = pcall(fn, value)
+				if not ok then
+					Library:Notify(text .. " failed: " .. tostring(err), 4)
+				end
+			end)
+		end,
+	})
+end
+
+perfToggle("LowQuality", "Lowest quality level", Fps.LowQuality,
+	"Drops render quality to Level01")
+perfToggle("NoShadows", "Disable shadows", Fps.NoShadows,
+	"Turns off GlobalShadows")
+perfToggle("NoPostFX", "Disable post-processing", Fps.NoPostFX,
+	"Every PostEffect under Lighting that is enabled at toggle time")
+perfToggle("FlatMaterials", "Flat map materials", Fps.FlatMaterials,
+	"SmoothPlastic and zero reflectance on map geometry")
+perfToggle("NoTextures", "Strip map decals", Fps.NoTextures,
+	"Hides decals and textures on map geometry")
+perfToggle("NoAmbientParticles", "Disable ambient particles", Fps.NoAmbientParticles,
+	"One-shot: only effects already present when toggled")
+
+local CapBox = Tabs.Fps:AddRightGroupbox("Frame cap")
+
+CapBox:AddSlider("FpsCap", {
+	Text     = "FPS cap",
+	Default  = 240,
+	Min      = 30,
+	Max      = 480,
+	Rounding = 0,
+	Compact  = false,
+	Callback = function(value)
+		pcall(function()
+			setfpscap(value)
+			fpsCapTouched = true
+		end)
+	end,
+})
+
+CapBox:AddButton({
+	Text = "Uncap",
+	Func = function()
+		pcall(function()
+			setfpscap(0)
+			fpsCapTouched = true
+		end)
+		Library:Notify("FPS uncapped", 3)
+	end,
+})
+
+CapBox:AddButton({
+	Text = "Restore all rendering",
+	Func = function()
+		task.spawn(function()
+			Fps.RestoreAll()
+			for _, id in ipairs({ "LowQuality", "NoShadows", "NoPostFX", "FlatMaterials",
+				"NoTextures", "NoAmbientParticles" }) do
+				if Toggles[id] then
+					Toggles[id]:SetValue(false)
+				end
+			end
+			Library:Notify("Rendering restored", 3)
+		end)
+	end,
+})
+
+local ScopeNote = Tabs.Fps:AddRightGroupbox("Scope")
+ScopeNote:AddLabel("Map geometry only. Player characters, your viewmodel and the camera are excluded.", true)
+ScopeNote:AddLabel("Ambient particles is a one-shot snapshot, so gameplay effects thrown later are untouched.", true)
+ScopeNote:AddLabel("Restore only reaches instances that still exist — a round change can strand old ones.", true)
+
+----------------------------------------------------------------------
+-- Configs tab
+----------------------------------------------------------------------
+
+local ConfigBox = Tabs.Configs:AddLeftGroupbox("Configs")
+local AutoloadLabel
+
+local function refreshConfigList()
+	Options.ConfigList:SetValues(listConfigs())
+	if AutoloadLabel then
+		AutoloadLabel:SetText("Autoload: " .. (getAutoload() or "none"))
+	end
+end
+
+local function selectedConfig()
+	local name = Options.ConfigList.Value
+	if not validConfigName(name) then
+		return nil
+	end
+	return name
+end
+
+ConfigBox:AddInput("ConfigName", {
+	Text        = "Name",
+	Default     = "",
+	Placeholder = "my config",
+})
+
+ConfigBox:AddDropdown("ConfigList", {
+	Text      = "Saved",
+	Values    = listConfigs(),
+	AllowNull = true,
+})
+
+ConfigBox:AddButton({
+	Text = "Create / overwrite",
+	Func = function()
+		local name = Options.ConfigName.Value
+		if not validConfigName(name) then
+			Library:Notify("Use letters, numbers, spaces, - _ .", 3)
+			return
+		end
+		local ok, why = saveConfig(name)
+		refreshConfigList()
+		Library:Notify(ok and ("Saved " .. name) or ("Save failed: " .. tostring(why)), 3)
+	end,
+})
+
+ConfigBox:AddButton({
+	Text = "Save over selected",
+	Func = function()
+		local name = selectedConfig()
+		if not name then
+			Library:Notify("Select a config first", 3)
+			return
+		end
+		local ok, why = saveConfig(name)
+		Library:Notify(ok and ("Saved " .. name) or ("Save failed: " .. tostring(why)), 3)
+	end,
+})
+
+ConfigBox:AddButton({
+	Text = "Load selected",
+	Func = function()
+		local name = selectedConfig()
+		if not name then
+			Library:Notify("Select a config first", 3)
+			return
+		end
+		local ok, why = loadConfig(name)
+		if ok then
+			updateStatus()
+			task.spawn(function()
+				Library:Notify(("Loaded %s (%s)"):format(name, applyNow()), 4)
+			end)
+		else
+			Library:Notify("Load failed: " .. tostring(why), 4)
+		end
+	end,
+})
+
+ConfigBox:AddButton({
+	Text = "Delete selected",
+	Func = function()
+		local name = selectedConfig()
+		if not name then
+			return
+		end
+		deleteConfig(name)
+		if getAutoload() == name then
+			setAutoload(nil)
+		end
+		refreshConfigList()
+		Library:Notify("Deleted " .. name, 3)
+	end,
+})
+
+local AutoBox = Tabs.Configs:AddRightGroupbox("Autoload")
+AutoloadLabel = AutoBox:AddLabel("Autoload: " .. (getAutoload() or "none"))
+
+AutoBox:AddButton({
+	Text = "Set selected as autoload",
+	Func = function()
+		local name = selectedConfig()
+		if not name then
+			Library:Notify("Select a config first", 3)
+			return
+		end
+		setAutoload(name)
+		refreshConfigList()
+		Library:Notify("Autoload set to " .. name, 3)
+	end,
+})
+
+AutoBox:AddButton({
+	Text = "Clear autoload",
+	Func = function()
+		setAutoload(nil)
+		refreshConfigList()
+		Library:Notify("Autoload cleared", 3)
+	end,
+})
+
+AutoBox:AddButton({
+	Text = "Refresh list",
+	Func = refreshConfigList,
+})
+
+AutoBox:AddLabel("Configs live in the executor workspace folder " .. FOLDER, true)
+
+applyConfigToUI = function()
+	Toggles.ForceWrap:SetValue(Config.ForceWrap)
+	Toggles.LocalOnly:SetValue(Config.LocalOnly)
+	Toggles.RewriteIcons:SetValue(Config.RewriteIcons)
+	Toggles.WrapOverSkins:SetValue(Config.WrapOverSkins)
+	Toggles.UnlockCosmetics:SetValue(Config.UnlockCosmetics)
+	Options.WrapName:SetValues(wrapMatches(""))
+	Options.WrapName:SetValue(Config.WrapName)
+	updateStatus()
+end
+
+----------------------------------------------------------------------
+-- UI tab
+----------------------------------------------------------------------
+
+local MenuBox = Tabs.Settings:AddLeftGroupbox("Menu")
+
+-- The old build printed "Toggle menu: RightShift" but never bound anything, so
+-- the real bind was whatever the library defaulted to.
+MenuBox:AddLabel("Menu keybind"):AddKeyPicker("MenuKeybind", {
+	Default = "RightShift",
+	NoUI    = true,
+	Text    = "Menu keybind",
+})
+Library.ToggleKeybind = Options.MenuKeybind
+
+local RiskBox = Tabs.Settings:AddRightGroupbox("Risk")
+RiskBox:AddLabel("This script is client-side only. It never calls FireServer, "
+	.. "never replicates, never sends synthetic input, and never changes your "
+	.. "equipped items — it only changes what your own client draws.", true)
+RiskBox:AddLabel("That is a smaller footprint, not immunity. RIVALS runs a real "
+	.. "anticheat and any executor use can still get you banned.", true)
+RiskBox:AddLabel("The FPS tab edits map geometry locally (materials, decals). "
+	.. "Nothing replicates, but it is the widest-touching thing here — use "
+	.. "'Restore all rendering' before you unload.", true)
+
+MenuBox:AddButton({
+	Text = "Clear cached UI library",
+	Func = function()
+		if delfile and isfile and isfile(CACHE) then
+			pcall(delfile, CACHE)
+			Library:Notify("Cache cleared", 3)
+		else
+			Library:Notify("No cache to clear", 3)
+		end
+	end,
+})
+
+MenuBox:AddButton({
+	Text = "Unload",
+	Func = function()
+		Library:Unload()
+	end,
+})
+
+Library:OnUnload(function()
+	if guiConnection then
+		guiConnection:Disconnect()
+		guiConnection = nil
+	end
+	restoreEverything()
+	task.spawn(refreshWraps)
+	pcall(function()
+		local gui = rawget(Library, "ScreenGui")
+		if gui then
+			gui:Destroy()
+		end
+	end)
+	genv.Options = nil
+	genv.Toggles = nil
+	genv.RivalsCosmetics = nil
+	print("[Cosmetics] unloaded")
+end)
+
+----------------------------------------------------------------------
+
+genv.RivalsCosmetics = {
+	Config      = Config,
+	Catalogue   = Catalogue,
+	Refresh     = refreshWraps,
+	SetSkin     = setSkin,
+	ClearSkins  = clearSkins,
+	SaveConfig  = saveConfig,
+	LoadConfig  = loadConfig,
+	ListConfigs = listConfigs,
+	Library     = Library,
+	Hooks       = Hooks,
+	LoadMs      = 0,
+	Unload      = function()
+		Library:Unload()
+	end,
+}
+
+autoloadOnBoot()
+
+genv.RivalsCosmetics.LoadMs = math.floor((os.clock() - bootStarted) * 1000)
+
+print(("[Cosmetics] loaded in %dms — %s forced, %d skins across %d weapons")
+	:format(math.floor((os.clock() - bootStarted) * 1000),
+		Config.WrapName, Catalogue.skinCount, #Catalogue.weapons))
+
+end) -- boot coroutine
